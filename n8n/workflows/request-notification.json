@@ -1,0 +1,76 @@
+{
+  "name": "LendLoop - Request Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/request-event",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger-1",
+      "name": "Loan Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nconst item = $input.first().json;\nconst headers = Object.fromEntries(\n  Object.entries(item.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)])\n);\n\nconst secret = process.env.LENDLOOP_HMAC_SECRET || '';\nif (secret.length < 16) {\n  throw new Error('LENDLOOP_HMAC_SECRET is missing or too short');\n}\n\nconst sig = headers['x-lendloop-signature'];\nconst ts = headers['x-lendloop-timestamp'];\nif (!sig || !ts) {\n  throw new Error('Missing X-LendLoop-Signature or X-LendLoop-Timestamp header');\n}\n\nconst tsNum = Number(ts);\nif (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > 5 * 60 * 1000) {\n  throw new Error('Webhook timestamp outside 5-minute replay window');\n}\n\nconst payload = item.body || {};\nconst canonical = `${ts}.${JSON.stringify(payload)}`;\nconst expected = 'v1=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\n\nconst a = Buffer.from(sig);\nconst b = Buffer.from(expected);\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  throw new Error('Invalid HMAC signature from Convex');\n}\n\nconst statusMessages = {\n  request_created: `New borrow request for \"${payload.toolName}\" (${payload.startDate} to ${payload.endDate}).`,\n  request_approved: `Approved: your request for \"${payload.toolName}\" (${payload.startDate} to ${payload.endDate}) is ready for pickup.`,\n  request_declined: `Update: your request for \"${payload.toolName}\" (${payload.startDate} to ${payload.endDate}) was declined.`,\n  loan_returned: `Returned: \"${payload.toolName}\" has been marked returned.`\n};\n\nreturn [{\n  json: {\n    verified: true,\n    idempotencyKey: payload.idempotencyKey,\n    loanId: payload.loanId,\n    eventType: payload.eventType,\n    recipientRole: payload.recipientRole,\n    message: statusMessages[payload.eventType] || `LendLoop update for ${payload.toolName}: ${payload.status}`\n  }\n}];"
+      },
+      "id": "verify-hmac-2",
+      "name": "Verify HMAC & Format Minimal Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.NOTIFICATION_WEBHOOK_URL}}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.message, recipientRole: $json.recipientRole, loanId: $json.loanId, idempotencyKey: $json.idempotencyKey }) }}",
+        "options": {}
+      },
+      "id": "send-notification-3",
+      "name": "Dispatch Notification (Retryable)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, idempotencyKey: $('Verify HMAC & Format Minimal Alert').first().json.idempotencyKey }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-ok-4",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 300]
+    }
+  ],
+  "connections": {
+    "Loan Event Webhook": {
+      "main": [[{ "node": "Verify HMAC & Format Minimal Alert", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC & Format Minimal Alert": {
+      "main": [[{ "node": "Dispatch Notification (Retryable)", "type": "main", "index": 0 }]]
+    },
+    "Dispatch Notification (Retryable)": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoop - Error Handler"
+  },
+  "active": false
+}

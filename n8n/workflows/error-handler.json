@@ -1,0 +1,85 @@
+{
+  "name": "LendLoop - Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "error-trigger-1",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst errItem = $input.first().json;\nconst secret = process.env.LENDLOOP_HMAC_SECRET || '';\nconst workflowName = errItem.workflow?.name || 'Unknown n8n Workflow';\nconst errorMessage = errItem.execution?.error?.message || 'Execution error';\nconst executionId = errItem.execution?.id || String(Date.now());\nconst payload = {\n  idempotencyKey: `err:${workflowName}:${executionId}`,\n  workflowName,\n  errorMessage\n};\nconst rawBody = JSON.stringify(payload);\nconst ts = String(Date.now());\nconst sig = 'v1=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\nreturn [{ json: { ts, sig, rawBody, alertText: `[LendLoop n8n Failure] ${workflowName}: ${errorMessage}` } }];"
+      },
+      "id": "format-error-2",
+      "name": "Sign Structured Failure Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.CONVEX_SITE_URL}}/api/n8n/error-report",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "content-type", "value": "application/json" },
+            { "name": "x-lendloop-signature", "value": "={{$json.sig}}" },
+            { "name": "x-lendloop-timestamp", "value": "={{$json.ts}}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{$json.rawBody}}",
+        "options": {}
+      },
+      "id": "report-convex-3",
+      "name": "Log Error to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.NOTIFICATION_WEBHOOK_URL}}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.alertText }) }}",
+        "options": {}
+      },
+      "id": "ops-alert-4",
+      "name": "Send Ops Failure Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 380],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Workflow Error Trigger": {
+      "main": [[{ "node": "Sign Structured Failure Report", "type": "main", "index": 0 }]]
+    },
+    "Sign Structured Failure Report": {
+      "main": [
+        [
+          { "node": "Log Error to Convex", "type": "main", "index": 0 },
+          { "node": "Send Ops Failure Alert", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
